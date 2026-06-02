@@ -1,0 +1,842 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // `url` přesunuto do `prisma.config.ts` (Prisma 7 zrušil url ve schématu).
+  // Runtime se připojuje přes driver adapter @prisma/adapter-pg (lib/prisma.ts).
+}
+
+// User role enum
+enum UserRole {
+  USER
+  MODERATOR
+  ADMIN
+}
+
+enum ReportStatus {
+  OPEN
+  REVIEWED
+  RESOLVED
+}
+
+// Typy aktivity logované do UserActivity. Nové typy přidávat na konec,
+// aby se staré záznamy nekolidovaly s případným re-orderingem.
+// Slouží jako podklad pro:
+//   - profil uživatele ("Co tento uživatel dělal naposledy")
+//   - budoucí badge/odznak systém (např. "První 10 komentářů → Nováček")
+//   - admin audit log (kdo kdy co)
+enum ModerationAction {
+  REVIEW
+  BLOCK
+}
+
+enum ModerationTargetType {
+  DEAL
+  COMMENT
+}
+
+enum ModerationStatus {
+  PENDING // čeká na rozhodnutí moderátora
+  APPROVED // false-positive / schváleno (review: obsah zůstává, block: žádný target neexistuje)
+  DELETED // moderátor smazal cílový obsah (jen u REVIEW)
+  DISMISSED // spam / troll / bez zájmu, zavřeno
+}
+
+enum UserActivityType {
+  VOTE_UP
+  VOTE_DOWN
+  VOTE_CHANGE // uživatel přepnul +1 ↔ -1
+  COMMENT_CREATE
+  COMMENT_DELETE
+  DEAL_CREATE
+  DEAL_EXPIRE_REPORT
+  FAVORITE_ADD
+  FAVORITE_REMOVE
+}
+
+model User {
+  id                       String    @id @default(uuid())
+  email                    String    @unique
+  username                 String    @unique
+  displayName              String?
+  avatarUrl                String?
+  passwordHash             String?
+  role                     UserRole  @default(USER)
+  emailVerified            Boolean   @default(false)
+  isBanned                 Boolean   @default(false)
+  reputation               Int       @default(0)
+  // Denormalizované počítadla aktivity — reálný zdroj pravdy jsou Deal/Vote/Comment,
+  // ale denormalizovat se vyplatí, protože badge/profil page čte counter mockrát
+  // a agregace přes miliony votes by byla drahá. Hodnoty se udržují atomicky přes
+  // $transaction v POST handlerech.
+  dealsCount               Int       @default(0)
+  votesCount               Int       @default(0)
+  commentsCount            Int       @default(0)
+  // Gamifikace.
+  // `xp` a `level` jsou denormalizované pro rychlý leaderboard a profile read —
+  // zdroj pravdy je `XpTransaction` (lze recompute přes `recomputeUserXp()`).
+  // `excludedFromGamification = true` vyřadí usera ze všech gamifikačních
+  // mechanismů (žádné XP, žádné badges, neukáže se v leaderboardu).
+  xp                       Int       @default(0)
+  level                    String    @default("stopar")
+  loginStreakDays          Int       @default(0)
+  lastLoginAt              DateTime?
+  excludedFromGamification Boolean   @default(false)
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+
+  deals               Deal[]
+  comments            Comment[]
+  votes               Vote[]
+  favorites           Favorite[]
+  reports             Report[]
+  sessions            Session[]
+  activeSessions      ActiveSession[]
+  pageViews           PageView[]
+  activities          UserActivity[]
+  moderationLogs      ModerationLog[]         @relation("ModerationLogAuthor")
+  moderationAllowlist ModerationAllowlist[]
+  xpTransactions      XpTransaction[]
+  badges              UserBadge[]
+  bansIssued          BannedIdentifier[]      @relation("BannedByUser")
+  adminAuditEntries   AdminAuditLog[]         @relation("AdminAuditAdmin")
+  // Stopař (deal alarm)
+  stopari             Stopar[]
+  stoparMatches       StoparMatch[]
+  notifications       Notification[]
+  channelPreferences  UserChannelPreferences?
+  telegramLinkTokens  TelegramLinkToken[]
+  commentVotes        CommentVote[]
+  hallOfFameMember    HallOfFameMember?       @relation("HallOfFameUser")
+  hallOfFameAdded     HallOfFameMember[]      @relation("HallOfFameAddedBy")
+  dealClicks          DealClick[]
+  priceCheckDecisions DealPriceCheck[]        @relation("PriceCheckReviewer")
+}
+
+/// Audit log XP udělování. Zdroj pravdy pro `User.xp` (denormalizováno tam pro
+/// rychlost). Idempotence se nehlídá na úrovni unique constraint — při edit
+/// teploty / smazání hlasu nebudeme dělat compensating entries (jednoduchost),
+/// ale `recomputeUserXp()` umí spočítat sum z transakcí kdykoli.
+model XpTransaction {
+  id          String   @id @default(cuid())
+  userId      String
+  amount      Int
+  reason      String // "deal_published" | "deal_upvoted" | "comment_created" | "deal_temp_50" | …
+  contextType String? // "deal" | "comment" | "vote"
+  contextId   String?
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  // Pro weekly/monthly leaderboard — `WHERE createdAt > now() - 7d` na všech userech.
+  @@index([createdAt])
+}
+
+/// Vlastněné badges. `@@unique([userId, badgeKey])` zajišťuje idempotence —
+/// druhý insert stejného badge skončí P2002 (engine to swallow-uje).
+model UserBadge {
+  id       String   @id @default(cuid())
+  userId   String
+  badgeKey String // matching `BadgeKey` v `lib/gamification/constants.ts`
+  earnedAt DateTime @default(now())
+  context  Json? // např. { dealId, temperature } pro hot_deal_100
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, badgeKey])
+  @@index([userId])
+}
+
+model VerificationToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  email     String
+  type      String // "EMAIL_VERIFY" or "PASSWORD_RESET"
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([email])
+  @@index([token])
+}
+
+model Session {
+  id         String   @id @default(uuid())
+  userId     String
+  expiresAt  DateTime
+  /// Maximální platnost session v dnech — určuje o kolik se prodlouží při
+  /// sliding refresh. 7 default (běžné přihlášení), 30 pro „Pamatovat mě".
+  maxAgeDays Int      @default(7)
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Deal {
+  id                  String    @id @default(uuid())
+  title               String
+  slug                String    @unique
+  url                 String
+  description         String
+  imageUrl            String?
+  currentPrice        Int?
+  originalPrice       Int?
+  discountPercent     Int? // Celé Kč (rozhodnutí 2026-06-01: ceny vždy celá koruna). Uloženo pro filtrování, lze i dopočítávat.
+  couponCode          String?
+  isLocal             Boolean   @default(false)
+  fromGermany         Boolean   @default(false) // Nákup z Německa (DE retailer) — zobrazí vlajku a odkaz na nákupní průvodce
+  fromAbroad          Boolean   @default(false) // Nákup ze zahraničí (non-DE) — zobrazí globus badge
+  temperature         Int       @default(0) // Hotness (součet up/down-votes)
+  isPublished         Boolean   @default(true)
+  isExpired           Boolean   @default(false)
+  expiredReportsCount Int       @default(0) // Počet uživatelských nahlášení „vypršelo". Při EXPIRED_THRESHOLD (lib/constants.ts, aktuálně 2) → isExpired=true.
+  suspectedInactiveAt DateTime? // Chrome-plugin robot označil „nejspíš neaktivní" (proklik webu jako člověk, bez důvodu). null = neoznačeno. Admin v banneru na detailu slevy potvrdí (→ isExpired=true) nebo vyvrátí (→ null). Viz /api/admin/deals/inactive-review.
+  commentCount        Int       @default(0) // Denormalizovaný počet komentářů — udržován při create/delete komentáře.
+  clickCount          Int       @default(0) // Denormalizovaný počet prokliků na deal.url ("K nabídce" tlačítko). Atomicky inkrementováno spolu s `DealClick.create` v transakci. UI ukáže veřejně až od 10 prokliků (do té doby skryté kvůli "0 clicks" sociálnímu cue u nových dealů).
+  lastRefreshedAt     DateTime? // Autor dealu kliknul „označit jako aktivní" — pro „Aktualizováno" badge.
+  startsAt            DateTime?
+  expiresAt           DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  storeId String?
+  store   Store?  @relation(fields: [storeId], references: [id], onDelete: SetNull)
+
+  categoryId String?
+  category   Category? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+
+  comments       Comment[]
+  votes          Vote[]
+  favorites      Favorite[]
+  reports        Report[]
+  expiredReports DealExpiredReport[]
+  images         DealImage[]
+  stoparMatches  StoparMatch[]
+  clicks         DealClick[]
+  priceChecks    DealPriceCheck[]
+
+  // Stopař MVP — flag pro background match-worker (false = ke zpracování).
+  stoparMatched Boolean @default(false)
+
+  // Spravováno triggerem `deal_search_vector_trg` (viz migrace
+  // 20260510120000_add_stopar/migration.sql). Prisma na něj NIKDY nesahá —
+  // typ je `Unsupported`, takže nezahrne do generovaných types/writes.
+  // FTS query přes prisma.$queryRaw, viz lib/stopar/match.ts.
+  searchVector Unsupported("tsvector")? @map("search_vector")
+
+  @@index([slug])
+  @@index([createdAt])
+  @@index([categoryId])
+  @@index([storeId])
+  @@index([isPublished])
+  @@index([isExpired])
+  @@index([isPublished, commentCount])
+}
+
+/// Galerie obrázků dealu (max 5). Stávající Deal.imageUrl zachován jako
+/// rychlý fallback pro listing — readery primárně zkusí images[] (primary
+/// nebo position 0), při prázdném images[] padnou na Deal.imageUrl.
+/// Backfill žádný — staré dealy s imageUrl zůstávají beze změny.
+///
+/// `position` 0..4, ne unique constraint per deal — drobnou inkonzistenci
+/// (dva s position 1) toleruje listing logika (řadí ASC, vezme první);
+/// strict unique by zkomplikoval reorder transakci (museli bychom dělat
+/// dvojí update s temporary positions).
+model DealImage {
+  id        String   @id @default(cuid())
+  dealId    String
+  url       String // /uploads/deals/<filename>.webp — vždy lokální (validováno)
+  position  Int      @default(0)
+  isPrimary Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  deal Deal @relation(fields: [dealId], references: [id], onDelete: Cascade)
+
+  @@index([dealId, position])
+}
+
+// Uživatelé mohou nahlásit deal jako vypršelý.
+// Unikátní (userId, dealId) — jeden uživatel = jedno nahlášení.
+// Pokud autor dealu klikne „označit jako aktivní", všechny záznamy pro tenhle deal se smažou.
+model DealExpiredReport {
+  id        String   @id @default(uuid())
+  userId    String
+  dealId    String
+  createdAt DateTime @default(now())
+
+  deal Deal @relation(fields: [dealId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dealId])
+  @@index([dealId])
+}
+
+/// Prokliky "K nabídce" tlačítka na external retailer URL.
+/// Zaznamenává jednotlivé clicky pro time-series analytics v adminu
+/// (top kliknuté dealy / 24h / 7d / 30d). Denormalizovaný counter
+/// `Deal.clickCount` se udržuje atomicky v transakci.
+///
+/// Žádné IP/UA — privacy-first. Anonymní clicky mají `userId = null`.
+/// Dedup proti spam-clicku: in-memory rate-limiter per IP (5 min okno)
+/// v endpointu, IP se nikam neukládá.
+///
+/// Retence 90 dní — denně sweep v `lib/stopar/notifier.ts` cleanup ticku.
+/// Counter na Deal zůstává (historie agregátu).
+model DealClick {
+  id        String   @id @default(uuid())
+  dealId    String
+  userId    String? // null = anonymní (nepřihlášený návštěvník)
+  createdAt DateTime @default(now())
+
+  deal Deal  @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([dealId, createdAt])
+  @@index([createdAt])
+}
+
+/// Historie automatických kontrol ceny dealu (price-refresh bot, 2× denně).
+///
+/// Worker `scripts/price-refresh.mjs` projede aktivní dealy přes endpoint
+/// `/api/internal/price-refresh`, fetchne external URL, porovná `fetchedPrice`
+/// s `previousPrice` (snímek `Deal.currentPrice` v okamžiku checku):
+///   - OK          = rozdíl ≤ MISMATCH_THRESHOLD (lib/price-refresh.ts, akt. 10 %)
+///   - MISMATCH    = rozdíl > threshold → admin schvaluje v `/admin → Ceny`
+///   - NOT_FOUND   = HTTP 404 nebo redirect na homepage (deal pravděpodobně
+///                   odstraněn z e-shopu) → auto `Deal.isExpired = true`
+///   - FETCH_ERROR = timeout/network, retry příští tick (nepenalizuje deal)
+///
+/// **Decision flow** (jen pro MISMATCH):
+///   - `ACCEPT` → `Deal.currentPrice = fetchedPrice` (admin potvrzuje novou)
+///   - `REJECT` → ignorovat (bot špatně scrapoval, zachovat staré)
+///   - `EXPIRE` → `Deal.isExpired = true` (admin: "deal už nedává smysl")
+///
+/// Retention 90 dní v `runCleanupTick()` — historie pro debug, ne forever.
+model DealPriceCheck {
+  id            String              @id @default(uuid())
+  dealId        String
+  checkedAt     DateTime            @default(now())
+  previousPrice Int? // snímek Deal.currentPrice v okamžiku checku (celé Kč)
+  fetchedPrice  Int? // null = scrape selhal nebo cena ne nalezena (celé Kč)
+  status        PriceCheckStatus
+  errorCode     String? // detail pro debug: HTTP_404, PARSE_FAIL, ...
+  reviewedBy    String? // adminId pokud rozhodl o MISMATCH
+  reviewedAt    DateTime?
+  decision      PriceCheckDecision? // null dokud neřešeno
+
+  deal     Deal  @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  reviewer User? @relation("PriceCheckReviewer", fields: [reviewedBy], references: [id], onDelete: SetNull)
+
+  @@index([dealId, checkedAt])
+  @@index([status, decision]) // pro admin dotaz: "MISMATCH s decision=null"
+  @@index([checkedAt]) // pro retention sweep
+}
+
+enum PriceCheckStatus {
+  OK
+  MISMATCH
+  NOT_FOUND
+  FETCH_ERROR
+}
+
+enum PriceCheckDecision {
+  ACCEPT
+  REJECT
+  EXPIRE
+}
+
+model Category {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  icon      String?
+  createdAt DateTime @default(now())
+
+  deals   Deal[]
+  stopari Stopar[]
+}
+
+model Store {
+  id         String   @id @default(uuid())
+  name       String
+  slug       String   @unique
+  logoUrl    String?
+  websiteUrl String?
+  createdAt  DateTime @default(now())
+
+  deals   Deal[]
+  stopari Stopar[]
+}
+
+model Comment {
+  id        String   @id @default(uuid())
+  content   String
+  /// Denormalizovaný součet `CommentVote.value` (+1/-1). Aktualizuje se
+  /// atomicky v transakci s vote create/update/delete.
+  score     Int      @default(0)
+  /// Počet hlasujících (pro UI „rated by N users"). Stejně jako score atomicky.
+  voteCount Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  dealId String
+  deal   Deal   @relation(fields: [dealId], references: [id], onDelete: Cascade)
+
+  parentId String?
+  parent   Comment?  @relation("CommentReplies", fields: [parentId], references: [id], onDelete: SetNull)
+  replies  Comment[] @relation("CommentReplies")
+
+  votes CommentVote[]
+
+  @@index([dealId])
+  @@index([userId])
+  @@index([dealId, createdAt])
+}
+
+/// Hlas na komentář (+1/-1). UNIQUE [userId, commentId] = 1 hlas/user/komentář.
+/// Self-vote je filtrovaný v API (nedává smysl + farming).
+model CommentVote {
+  id        String   @id @default(cuid())
+  userId    String
+  commentId String
+  value     Int // +1 nebo -1 (validace v API)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, commentId])
+  @@index([commentId])
+  @@index([userId])
+}
+
+model Vote {
+  id        String   @id @default(uuid())
+  value     Int // +1 or -1
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  dealId String
+  deal   Deal   @relation(fields: [dealId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dealId])
+  @@index([dealId])
+  @@index([userId, createdAt])
+}
+
+model Favorite {
+  id     String @id @default(uuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  dealId    String
+  deal      Deal     @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, dealId])
+  @@index([userId])
+}
+
+model Report {
+  id        String       @id @default(uuid())
+  reason    String
+  note      String?
+  status    ReportStatus @default(OPEN)
+  createdAt DateTime     @default(now())
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  dealId String
+  deal   Deal   @relation(fields: [dealId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([dealId])
+  @@index([userId])
+}
+
+// Aktivní návštěvníci — ephemeral záznamy, TTL ~10 min (lazy cleanup při pingu).
+// Slouží výhradně pro admin přehled. Nikdy se nezobrazují uživatelům.
+model ActiveSession {
+  id        String   @id @default(cuid())
+  ip        String
+  country   String?
+  pathname  String
+  userId    String?
+  userAgent String?
+  firstSeen DateTime @default(now())
+  lastSeen  DateTime @updatedAt
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([lastSeen])
+}
+
+// Historická loga stránek — retention 31 dní (lazy cleanup při pingu).
+// Slouží výhradně pro admin analytiku. IP a country jsou osobní/pseudonymní údaj
+// dle GDPR — právní základ: oprávněný zájem provozovatele,.
+model PageView {
+  id        String   @id @default(cuid())
+  pathname  String
+  ip        String
+  country   String?
+  userId    String?
+  browser   String?
+  os        String?
+  source    String? // Zdroj návštěvy (first-touch): "Google" | "Seznam" | "Sociální sítě" | "Přímý" | host odkazujícího webu. Klient klasifikuje z document.referrer (sessionStorage, BEZ cookie). Anonymizované — neukládá URL ani query.
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([pathname, createdAt])
+  @@index([country, createdAt])
+  @@index([source, createdAt])
+}
+
+// Audit log uživatelské aktivity.
+// Retention: bez TTL (historická data, potřebná pro badge výpočty + admin audit).
+// Pokud tabulka někdy překročí ~50M řádků, rozvažíme partitioning per month.
+// Zápis probíhá atomicky v $transaction společně s mutací zdrojové tabulky
+// (Vote/Comment/Deal/Favorite) — viz handlery /app/api/*.
+model UserActivity {
+  id         String           @id @default(cuid())
+  userId     String
+  type       UserActivityType
+  // Volně-polymorfní odkaz na předmět aktivity — FK NEZAVÁDÍME,
+  // protože target může být Deal, Comment, Vote, Favorite a target může být
+  // později smazán (záznam aktivity přežívá = audit historie).
+  targetType String? // "Deal" | "Comment" | "Vote" | "Favorite" | null
+  targetId   String?
+  metadata   Json? // např. { "value": +1, "previousValue": -1 } pro VOTE_CHANGE
+  createdAt  DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([type, createdAt])
+  @@index([targetType, targetId])
+}
+
+// Interní fronta návrhů nabídek (např. od n8n robota).
+// Záznamy zde NEJSOU publikované na webu — slouží jako review queue.
+// Workflow: queued -> approved -> published, nebo queued -> rejected, nebo queued -> expired (retention).
+model DealCandidate {
+  id              String    @id @default(cuid())
+  source          String // např. "n8n:heureka", "external:rss"
+  sourceUrl       String    @unique // deduplikace na úrovni DB; duplicitní ingest vyhodí P2002
+  title           String
+  description     String?
+  merchant        String?
+  priceOld        Decimal?  @db.Decimal(10, 2)
+  priceNew        Decimal?  @db.Decimal(10, 2)
+  discountPercent Int?
+  score           Int?
+  categorySlug    String? // slug kategorie navržený robotem (musí existovat v Category.slug, jinak ignorováno při publish)
+  status          String    @default("queued") // queued | approved | rejected | published | expired
+  rawPayload      Json? // surová odpověď ze zdroje pro debug / re-parsing
+  reviewedAt      DateTime?
+  publishedAt     DateTime?
+  rejectedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([source])
+  @@index([status, createdAt])
+}
+
+// Moderation log — každý REVIEW nebo BLOCK hit ze severity engine (lib/moderation/*).
+// ALLOW se NEzapisuje (zaplnilo by DB, nemá value).
+// Workflow:
+//   - BLOCK: engine odmítá obsah; logujeme s targetId=null + status=PENDING.
+//     Moderátor vidí false-positives (čím přidat do allowlistu) nebo oprávněné odmítnutí
+//     (→ dismiss). Obsah neexistuje, nelze "smazat", jen schválit (=zavřít) nebo dismiss.
+//   - REVIEW: engine propustí obsah; logujeme PO uložení s targetId + status=PENDING.
+//     Moderátor: Approve (ponechá), Delete (smaže target), Dismiss (zavře bez akce).
+// Lock: lockedBy/lockedAt zabrání souběžné editaci dvou moderátorů. Expirace 5 min.
+// Retention: 180 dní, cleanup v `POST /api/internal/moderation-cleanup`.
+model ModerationLog {
+  id             String               @id @default(cuid())
+  action         ModerationAction
+  targetType     ModerationTargetType
+  targetId       String? // null pro BLOCK (obsah nebyl uložen)
+  userId         String // autor obsahu
+  user           User                 @relation("ModerationLogAuthor", fields: [userId], references: [id], onDelete: Cascade)
+  rawText        String // původní text; přístup jen pro moderátory
+  normalizedText String // strict varianta (audit)
+  matched        String[] // slovníková slova, která trefila
+  reasons        String[] // formátované důvody, viz lib/moderation/index.ts formatReason
+  status         ModerationStatus     @default(PENDING)
+  reviewedBy     String? // id moderátora
+  reviewedAt     DateTime?
+  lockedBy       String? // id moderátora, který si položku otevřel
+  lockedAt       DateTime?
+  createdAt      DateTime             @default(now())
+
+  @@index([status, createdAt])
+  @@index([targetType, targetId])
+  @@index([userId])
+  @@index([lockedBy, lockedAt])
+}
+
+// Dynamický allowlist editovatelný z admin UI. Zdroj pravdy pro false-positives
+// objevené za běhu (statický allowlist v `lib/moderation/dictionaries/allowlist.ts`
+// zůstává jako základ, tato tabulka ho rozšiřuje).
+// Match engine si drží 30s in-memory cache (per-worker). Po zápisu endpoint cache
+// invaliduje u svého workera; ostatní workery ji doženou do 30 s.
+model ModerationAllowlist {
+  id          String   @id @default(cuid())
+  token       String   @unique // normalizovaný token
+  note        String? // proč byl přidán (např. "false-positive: peacock TV")
+  addedBy     String
+  addedByUser User     @relation(fields: [addedBy], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+enum BannedIdentifierType {
+  EMAIL
+  USERNAME
+}
+
+// Permanentní blacklist pro registrace. Funguje **nezávisle** na User řádku —
+// i kdyby admin smazal banovaného User row (např. GDPR delete request),
+// záznam tady persistuje a `/api/auth/register` ho odmítne.
+//
+// Zápisy:
+//   - automaticky přes `banUser()` v `lib/ban.ts` (při banu existujícího účtu)
+//   - manuálně přes admin UI (zatím není — přidá se později)
+//
+// Hodnoty jsou **vždy lowercased** (email i username) — case-insensitive
+// match při registraci. Unique constraint na `[type, value]` zabraňuje
+// duplicitě při opakovaném banu téhož identifikátoru.
+//
+// Pozn. záměrně NEukládáme IP — by-design rozhodnutí (false-positive na
+// sdílených WiFi / NAT / mobilní data, zbytečně agresivní).
+model BannedIdentifier {
+  id             String               @id @default(cuid())
+  type           BannedIdentifierType
+  value          String // lowercased — email nebo username
+  reason         String? // "vote manipulation", "spam", …
+  bannedByUserId String? // FK na admin/moderátor co bannul (nullable pro system bany)
+  originalUserId String? // koho jsme banovali — audit, optional (nemusí existovat)
+  createdAt      DateTime             @default(now())
+
+  bannedByUser User? @relation("BannedByUser", fields: [bannedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([type, value])
+  @@index([type, value])
+  @@index([originalUserId])
+}
+
+// ════════════════════════════════════════════════════════════════════════
+//  STOPAŘ — uživatelský deal alarm
+// ════════════════════════════════════════════════════════════════════════
+
+enum StoparMatchMode {
+  ALL_WORDS // "lego technic" → tsquery 'lego' & 'technic'
+  ANY_WORD // OR
+  EXACT_PHRASE // <-> phrase
+}
+
+enum NotificationType {
+  STOPAR_MATCH
+  COMMENT_REPLY // někdo odpověděl na můj komentář
+  COMMENT_MENTION // někdo mě označil @username v komentáři
+}
+
+enum NotificationChannel {
+  TELEGRAM
+  EMAIL // realtime per-match, ne digest. Žádné dávkování.
+}
+
+enum NotificationDeliveryState {
+  PENDING
+  SENT
+  FAILED
+  SKIPPED
+}
+
+/// Definice alarmu — co user hlídá.
+model Stopar {
+  id             String          @id @default(cuid())
+  userId         String
+  name           String          @db.VarChar(80)
+  keyword        String?         @db.VarChar(120)
+  /// Precomputed `to_tsquery('simple', ...)` text (z keyword + matchMode).
+  /// Vypočítá se v `lib/stopar/build-tsquery.ts` při create/edit.
+  tsQueryText    String?         @db.VarChar(500)
+  matchMode      StoparMatchMode @default(ALL_WORDS)
+  storeId        String?
+  categoryId     String?
+  minPrice       Int?
+  maxPrice       Int?
+  minTemperature Int             @default(0)
+  notifyWeb      Boolean         @default(true)
+  notifyTelegram Boolean         @default(false)
+  notifyEmail    Boolean         @default(false) // realtime per-match e-mail
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  store    Store?        @relation(fields: [storeId], references: [id], onDelete: SetNull)
+  category Category?     @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  matches  StoparMatch[]
+
+  @@index([userId, isActive])
+  @@index([isActive, storeId])
+  @@index([isActive, categoryId])
+}
+
+/// Záznam shody — pohání feed `/stopari` a digest mailer.
+model StoparMatch {
+  id               String    @id @default(cuid())
+  stoparId         String
+  dealId           String
+  /// Denormalizováno z Stopar.userId — feed query bez JOIN.
+  userId           String
+  seenAt           DateTime?
+  clickedAt        DateTime?
+  notifiedChannels String[]  @default([])
+  createdAt        DateTime  @default(now())
+
+  stopar Stopar @relation(fields: [stoparId], references: [id], onDelete: Cascade)
+  deal   Deal   @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([stoparId, dealId])
+  @@index([userId, seenAt, createdAt])
+  @@index([dealId])
+  @@index([createdAt])
+}
+
+/// Univerzální in-app notifikace. Existence řádku = WEB delivery proběhla.
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  type      NotificationType
+  title     String           @db.VarChar(200)
+  body      String           @db.VarChar(500)
+  link      String           @db.VarChar(500)
+  meta      Json?
+  seenAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  user       User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveries NotificationDelivery[]
+
+  @@index([userId, seenAt, createdAt])
+}
+
+/// Per-channel fronta s retry stavem. Aktuálně jen TELEGRAM.
+model NotificationDelivery {
+  id             String                    @id @default(cuid())
+  notificationId String
+  channel        NotificationChannel
+  state          NotificationDeliveryState @default(PENDING)
+  attempts       Int                       @default(0)
+  nextAttemptAt  DateTime                  @default(now())
+  lastError      String?
+  priority       Int                       @default(100)
+  createdAt      DateTime                  @default(now())
+  updatedAt      DateTime                  @updatedAt
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@index([state, nextAttemptAt, priority])
+  @@index([notificationId])
+}
+
+/// Per-user wide nastavení kanálů a notifikací.
+/// Telegram link, throttling, toggles pro různé typy upozornění.
+model UserChannelPreferences {
+  userId                String    @id
+  telegramChatId        String?   @unique @db.VarChar(64)
+  telegramLinkedAt      DateTime?
+  realtimeMaxPerHour    Int       @default(10)
+  quietHoursStart       Int?
+  quietHoursEnd         Int?
+  /// Zapnout/vypnout in-app notifikaci, když mi někdo odpoví na komentář.
+  /// Default ON (chování platformy = engagement-driven).
+  notifyCommentReplies  Boolean   @default(true)
+  /// Zapnout/vypnout in-app notifikaci, když mě někdo označí @username v komentáři.
+  /// Default ON.
+  notifyCommentMentions Boolean   @default(true)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// Síň slávy — manuálně kurátorovaný seznam přispěvatelů k platformě
+/// (tvůrci videí, marketing, návrh, partneři). Liší se od `lovec_zakladatel`
+/// (automaticky první 25 lovců) — toto je ručně přidávané, mohou ale nemusí
+/// mít účet na platformě.
+model HallOfFameMember {
+  id            String   @id @default(cuid())
+  name          String   @db.VarChar(120)
+  userId        String?  @unique
+  user          User?    @relation("HallOfFameUser", fields: [userId], references: [id], onDelete: SetNull)
+  contribution  String   @db.VarChar(500)
+  avatarUrl     String?  @db.VarChar(500)
+  instagramUrl  String?  @db.VarChar(500)
+  twitterUrl    String?  @db.VarChar(500)
+  youtubeUrl    String?  @db.VarChar(500)
+  websiteUrl    String?  @db.VarChar(500)
+  /// Manuální order (nižší = výš v seznamu). Default 0, ties = addedAt ASC.
+  position      Int      @default(0)
+  addedAt       DateTime @default(now())
+  addedByUserId String?
+  addedBy       User?    @relation("HallOfFameAddedBy", fields: [addedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([position, addedAt])
+}
+
+/// Audit log admin/moderator akcí — kdo, co, kdy, na koho.
+/// Retence 30 dní (cleanup v stopar-cleanup tick).
+model AdminAuditLog {
+  id         String   @id @default(cuid())
+  adminId    String? // nullable: pokud admin smazán, log zůstává pro audit
+  action     String // "TOGGLE_BAN" | "FORCE_LOGOUT" | "ROLE_CHANGE" | "DELETE_DEAL" | …
+  targetType String? // "USER" | "DEAL" | "COMMENT" | null
+  targetId   String?
+  metadata   Json? // např. { from: "USER", to: "MODERATOR" } pro role change
+  createdAt  DateTime @default(now())
+
+  admin User? @relation("AdminAuditAdmin", fields: [adminId], references: [id], onDelete: SetNull)
+
+  @@index([adminId, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
+  @@index([targetType, targetId])
+}
+
+/// Krátkodobý token pro link flow t.me/Bot?start=<token>.
+model TelegramLinkToken {
+  token     String    @id @db.VarChar(64)
+  userId    String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([userId])
+}

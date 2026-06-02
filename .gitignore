@@ -1,0 +1,24 @@
+# This is a read-only code showcase (not a runnable app), but keep hygiene:
+node_modules/
+.next/
+out/
+build/
+
+# Never publish secrets or local env
+.env
+.env.*
+!.env.example
+
+# Logs / artifacts
+logs/
+*.log
+test-results/
+playwright-report/
+coverage/
+*.tsbuildinfo
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
